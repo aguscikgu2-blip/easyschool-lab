@@ -25,6 +25,9 @@
     .guru-id { color: #64748b; font-size: 12px; margin-top: 6px; }
     #status { font-size: 13px; color: #0f766e; line-height: 1.5; }
     #status.error { color: #b91c1c; }
+    .indicators { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:12px; }
+    .indicator { border:1px solid #ffffff60; border-radius:6px; padding:5px 8px; }
+    #sync-info { font-size:13px; color:#475569; line-height:1.5; }
     #cache-info { font-size: 12px; color: #475569; }
   </style>
 </head>
@@ -32,7 +35,8 @@
   <header>
     <h2>EasySchool Lab</h2>
     <div>Sistem Administrasi Sekolah</div>
-    <small>Pelajaran 5 · IndexedDB v1</small>
+    <small>Pelajaran 6 · Smart Sync v1</small>
+    <div class="indicators"><span class="indicator" id="connection" role="status"></span><span class="indicator" id="sync-state" role="status">Belum diperiksa</span></div>
   </header>
   <main>
     <section id="portal" class="page">
@@ -59,6 +63,7 @@
       </div>
       <h3>Master Data Guru</h3>
       <p id="status" role="status"></p>
+      <p id="sync-info" role="status"></p>
       <p id="cache-info"></p>
       <div id="daftarGuru"></div>
     </section>
@@ -97,9 +102,8 @@
     }
 
     // 3. Menyimpan data terbaru secara lokal.
-    async function saveLocal(data) {
+    async function saveLocal(record) {
       const db = await openDB();
-      const record = { data, updatedAt: new Date().toISOString() };
       try {
         await new Promise((resolve, reject) => {
           const tx = db.transaction(STORE, 'readwrite');
@@ -143,58 +147,126 @@
       if (!data.length) fragment.append(document.createTextNode('Belum ada data guru.'));
       daftar.replaceChildren(fragment);
     }
+    // 6. Status koneksi dan sinkronisasi dipisahkan dari kecepatan baca lokal.
+    const status = document.getElementById('status');
+    const syncInfo = document.getElementById('sync-info');
+    const syncState = document.getElementById('sync-state');
+    const tombol = document.getElementById('btnLoad');
+    const connection = document.getElementById('connection');
+    let current = null;
+    let currentSource = '';
+    let running = false;
+    const adminVisible = () => !document.getElementById('admin').hidden;
+    const dateLabel = value => new Date(value).toLocaleString('id-ID');
     function showCacheTime(record) {
       document.getElementById('cache-info').textContent = record?.updatedAt
-        ? 'Cache diperbarui: ' + new Date(record.updatedAt).toLocaleString('id-ID') : '';
+        ? 'Data terakhir diperbarui: ' + dateLabel(record.updatedAt) : '';
     }
-
-    // 6. Local first: buka dari cache, kecuali pengguna meminta data terbaru.
-    async function loadGuru(forceRefresh = false) {
-      const status = document.getElementById('status');
-      const tombol = document.getElementById('btnLoad');
-      if (tombol.disabled) return;
-      tombol.disabled = true;
+    function showConnection() {
+      connection.textContent = navigator.onLine ? 'Jaringan terdeteksi' : 'Offline';
+    }
+    function setSync(label, detail) {
+      syncState.textContent = label;
+      syncInfo.textContent = detail;
+    }
+    function showData(record, source, seconds) {
+      renderGuru(record.data);
       status.classList.remove('error');
-      status.textContent = 'Memeriksa data lokal...';
+      status.textContent = `${record.data.length} guru | ${source} | ${seconds} detik`;
+      showCacheTime(record);
+    }
+    // 7. Stale-while-revalidate: cache tampil dulu, lalu cek API.
+    // Hanya satu permintaan aktif. Timeout mencegah tombol terkunci terlalu lama.
+    async function loadGuru(forceRefresh = false) {
+      if (running) return;
+      running = true;
+      tombol.disabled = true;
+      showConnection();
       const start = performance.now();
-      const elapsed = () => ((performance.now() - start) / 1000).toFixed(3);
-      let cached = null;
+      const elapsed = since => ((performance.now() - since) / 1000).toFixed(3);
+      let cached = current;
+      let source = currentSource || 'Memori';
       try {
         try {
           const record = await readLocal();
-          if (record && Array.isArray(record.data)) cached = record;
-        } catch (error) { console.warn('Cache tidak tersedia:', error); }
-        if (cached) {
-          renderGuru(cached.data);
-          showCacheTime(cached);
-          status.textContent = `${cached.data.length} guru | IndexedDB | ${elapsed()} detik`;
-          if (!forceRefresh) return;
-        }
-        status.textContent = 'Mengambil data terbaru dari server...';
-        const response = await fetch(API_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const result = await response.json();
-        if (!result.ok || !Array.isArray(result.data)) throw new Error('Data API tidak valid.');
-        renderGuru(result.data);
-        status.textContent = `${result.data.length} guru | Server | ${elapsed()} detik`;
-        try {
-          const record = await saveLocal(result.data);
-          showCacheTime(record);
-          status.textContent += ' | Tersimpan lokal';
+          if (record && Array.isArray(record.data) && (!cached ||
+              (record.checkedAt || record.updatedAt || '') >= (cached.checkedAt || cached.updatedAt || ''))) {
+            cached = record;
+            source = 'IndexedDB';
+          }
         } catch (error) {
-          status.textContent += ' | Gagal menyimpan cache';
+          console.warn('Cache tidak tersedia:', error);
+        }
+        if (cached) {
+          current = cached;
+          currentSource = source;
+          showData(cached, source, elapsed(start));
+        } else {
+          status.textContent = 'Belum ada data lokal.';
+        }
+        if (!navigator.onLine && !forceRefresh) {
+          setSync('Offline', cached ? 'Menampilkan data terakhir. Sinkronisasi dilanjutkan saat jaringan kembali.' : 'Belum ada cache. Hubungkan internet untuk mengambil data pertama.');
+          return;
+        }
+        setSync('Memeriksa server…', 'Memeriksa pembaruan data tanpa menghapus tampilan lokal.');
+        const serverStart = performance.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        let result;
+        try {
+          const response = await fetch(API_URL, { cache: 'no-store', signal: controller.signal });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          result = await response.json();
+          if (!result.ok || !Array.isArray(result.data) || !result.data.every(g => g && typeof g === 'object' && !Array.isArray(g))) throw new Error('Data API tidak valid.');
+        } finally { clearTimeout(timer); }
+        const serverTime = elapsed(serverStart);
+        const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(result.data);
+        const now = new Date().toISOString();
+        const record = { data: result.data, updatedAt: changed ? now : (cached.updatedAt || now), checkedAt: now };
+        current = record;
+        currentSource = 'Memori';
+        if (changed) showData(record, 'Server', serverTime);
+        try {
+          await saveLocal(record);
+          currentSource = 'IndexedDB';
+          showCacheTime(record);
+          setSync('Tersinkronisasi', `${changed ? 'Data diperbarui' : 'Tidak ada perubahan'} | Server: ${serverTime} detik | Cek terakhir: ${dateLabel(now)}`);
+        } catch (error) {
+          setSync('Cache belum tersimpan', `Data server tersedia, tetapi gagal menyimpan IndexedDB. | Server: ${serverTime} detik`);
           console.warn(error);
         }
       } catch (error) {
         if (cached) {
-          status.textContent = 'Server tidak tersedia | Menampilkan data IndexedDB terakhir';
+          setSync('Belum tersinkronisasi', 'Server tidak tersedia. Menampilkan data terakhir; coba lagi atau tunggu koneksi kembali.');
         } else {
           status.classList.add('error');
           status.textContent = 'Gagal memuat data: ' + error.message;
+          setSync('Belum tersinkronisasi', 'Belum ada data untuk ditampilkan.');
         }
-        console.error(error);
-      } finally { tombol.disabled = false; }
+        console.warn(error);
+      } finally {
+        running = false;
+        tombol.disabled = false;
+        showConnection();
+      }
     }
+    // 8. Cek ketika jaringan kembali dan tiap 60 detik selama admin terlihat.
+    showConnection();
+    window.addEventListener('offline', () => {
+      showConnection();
+      setSync('Offline', 'Jaringan terputus. Data lokal tetap tersedia jika sudah tersimpan.');
+    });
+    window.addEventListener('online', () => {
+      showConnection();
+      if (adminVisible() && !document.hidden) loadGuru(false);
+      else setSync('Perlu diperiksa', 'Buka Administrator untuk memeriksa data terbaru.');
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && adminVisible() && navigator.onLine) loadGuru(false);
+    });
+    setInterval(() => {
+      if (!document.hidden && adminVisible() && navigator.onLine) loadGuru(false);
+    }, 60000);
   </script>
 </body>
 </html>
