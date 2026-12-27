@@ -28,6 +28,18 @@
     .indicators { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:12px; }
     .indicator { border:1px solid #ffffff60; border-radius:6px; padding:5px 8px; }
     #sync-info { font-size:13px; color:#475569; line-height:1.5; }
+    .btn.secondary { background: #475569; }
+    .btn.danger { background: #b91c1c; }
+    .btn.small { padding: 8px 14px; font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .pending { color: #92400e; font-size: 12px; margin-top: 7px; }
+    .notice { background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 12px; font-size: 13px; line-height: 1.5; margin: 10px 0; }
+    .form { background: white; border: 1px solid #cbd5e1; border-radius: 12px; padding: 14px; margin: 12px 0; }
+    .form[hidden] { display: none; }
+    .form h3 { margin: 0 0 12px; }
+    .form label { display: block; font-size: 13px; font-weight: bold; margin: 10px 0 5px; }
+    .form input, .form select { width: 100%; padding: 10px; border: 1px solid #94a3b8; border-radius: 7px; font: inherit; background: white; }
+    #edit-info { font-size: 13px; color: #475569; }
     #cache-info { font-size: 12px; color: #475569; }
   </style>
 </head>
@@ -35,7 +47,7 @@
   <header>
     <h2>EasySchool Lab</h2>
     <div>Sistem Administrasi Sekolah</div>
-    <small>Pelajaran 6 · Smart Sync v1</small>
+    <small>Pelajaran 7 · CRUD Local First v1</small>
     <div class="indicators"><span class="indicator" id="connection" role="status"></span><span class="indicator" id="sync-state" role="status">Belum diperiksa</span></div>
   </header>
   <main>
@@ -60,11 +72,22 @@
       <div class="toolbar">
         <button class="btn" data-page="portal">Kembali</button>
         <button class="btn" id="btnLoad">Muat Ulang Data</button>
+        <button class="btn" id="btnAdd" disabled>+ Tambah Guru</button>
       </div>
       <h3>Master Data Guru</h3>
       <p id="status" role="status"></p>
       <p id="sync-info" role="status"></p>
       <p id="cache-info"></p>
+      <div class="notice"><strong id="pending-count">Antrean lokal: 0 perubahan</strong><br>Perubahan pada latihan ini hanya tersimpan di perangkat ini. Belum dikirim ke Spreadsheet.<div class="actions"><button class="btn secondary small" id="btnDiscard" disabled>Batalkan semua perubahan lokal</button></div></div>
+      <p id="edit-info" role="status"></p>
+      <form class="form" id="guruForm" hidden>
+        <h3 id="formTitle">Tambah Guru</h3>
+        <p id="formId"></p>
+        <label for="nama">Nama guru</label><input id="nama" required maxlength="120" autocomplete="off">
+        <label for="mapel">Mata pelajaran</label><input id="mapel" required maxlength="100" autocomplete="off">
+        <label for="guruStatus">Status</label><select id="guruStatus"><option>AKTIF</option><option>NONAKTIF</option></select>
+        <div class="actions"><button class="btn" id="btnSave" type="submit">Simpan Lokal</button><button class="btn secondary" id="btnCancel" type="button">Batal</button></div>
+      </form>
       <div id="daftarGuru"></div>
     </section>
   </main>
@@ -73,6 +96,7 @@
     const DB_NAME = 'EasySchoolLab';
     const STORE = 'cache';
     const KEY = 'master_guru';
+    const OUTBOX = 'master_guru_outbox_v1';
 
     // 1. Membuka database browser dan membuat penyimpanan jika belum ada.
     function openDB() {
@@ -115,6 +139,111 @@
       } finally { db.close(); }
     }
 
+    // Antrean terpisah dari cache server. Satu transaksi untuk membaca dan menambah operasi.
+    async function readPending() {
+      const db = await openDB();
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readonly');
+          const req = tx.objectStore(STORE).get(OUTBOX);
+          tx.oncomplete = () => resolve(Array.isArray(req.result) ? req.result : []);
+          tx.onabort = () => reject(tx.error || new Error('Gagal membaca antrean.'));
+        });
+      } finally { db.close(); }
+    }
+    async function changePending(operation) {
+      const db = await openDB();
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          const store = tx.objectStore(STORE);
+          const req = store.get(OUTBOX);
+          let next;
+          req.onsuccess = () => {
+            const old = Array.isArray(req.result) ? req.result : [];
+            next = operation ? [...old, operation] : [];
+            store.put(next, OUTBOX);
+          };
+          tx.oncomplete = () => resolve(next);
+          tx.onabort = () => reject(tx.error || new Error('Gagal menyimpan antrean.'));
+        });
+      } finally { db.close(); }
+    }
+    // Baca data dasar + terapkan perubahan lokal berurutan. Data server tidak ditimpa.
+    function applyPending(base, operations) {
+      const rows = new Map(base.map(g => [String(g.id), g]));
+      for (const op of operations) {
+        if (op.type === 'delete') rows.delete(op.id);
+        else rows.set(op.id, op.guru);
+      }
+      return [...rows.values()];
+    }
+    let pending = [];
+    let pendingReady = false;
+    let editing = null;
+    let saving = false;
+    const byId = id => document.getElementById(id);
+    const editInfo = byId('edit-info');
+    const form = byId('guruForm');
+    function displayPending() {
+      byId('pending-count').textContent = `Antrean lokal: ${pending.length} perubahan (belum dikirim)`;
+      byId('btnAdd').disabled = !pendingReady || !current || saving;
+      byId('btnDiscard').disabled = !pendingReady || !pending.length || saving;
+      byId('btnSave').disabled = saving;
+    }
+    function renderEffective() {
+      renderGuru(applyPending(current?.data || [], pending));
+      displayPending();
+    }
+    function openForm(guru = null) {
+      if (!pendingReady || saving || !current) return;
+      editing = guru;
+      byId('formTitle').textContent = guru ? 'Ubah Guru' : 'Tambah Guru';
+      byId('formId').textContent = guru ? 'ID: ' + guru.id : 'ID latihan dibuat otomatis.';
+      byId('nama').value = guru?.nama || '';
+      byId('mapel').value = guru?.mapel || '';
+      byId('guruStatus').value = guru?.status === 'NONAKTIF' ? 'NONAKTIF' : 'AKTIF';
+      form.hidden = false;
+      editInfo.textContent = '';
+      byId('nama').focus();
+    }
+    function closeForm() { form.hidden = true; editing = null; }
+    function newId() {
+      return 'LAB-' + (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    }
+    async function queueOperation(op) {
+      if (saving || !pendingReady) return false;
+      saving = true;
+      displayPending();
+      try {
+        pending = await changePending(op);
+        renderEffective();
+        editInfo.textContent = op ? 'Perubahan tersimpan di IndexedDB. Belum dikirim ke Spreadsheet.' : 'Seluruh perubahan lokal dibatalkan. Data server terakhir ditampilkan.';
+        return true;
+      } catch (error) {
+        editInfo.textContent = 'Penyimpanan gagal: ' + error.message;
+        return false;
+      } finally { saving = false; displayPending(); }
+    }
+    byId('btnAdd').addEventListener('click', () => openForm());
+    byId('btnCancel').addEventListener('click', closeForm);
+    byId('btnDiscard').addEventListener('click', async () => {
+      if (confirm('Batalkan semua perubahan lokal yang belum dikirim? Spreadsheet tidak akan diubah.')) {
+        if (await queueOperation(null)) closeForm();
+      }
+    });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (saving) return;
+      const nama = byId('nama').value.trim();
+      const mapel = byId('mapel').value.trim();
+      if (!nama || !mapel) { editInfo.textContent = 'Nama dan mata pelajaran wajib diisi.'; return; }
+      const id = editing ? String(editing.id) : newId();
+      const guru = { id, nama, mapel, status: byId('guruStatus').value };
+      const op = { operationId: newId(), type: editing ? 'update' : 'create', id, guru, createdAt: new Date().toISOString() };
+      if (await queueOperation(op)) closeForm();
+    });
+
     // 4. Navigasi SPA, tanpa memuat ulang halaman.
     function openPage(pageId) {
       document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== pageId; });
@@ -142,6 +271,27 @@
         id.className = 'guru-id';
         id.textContent = `${guru.id ?? ''} | ${guru.status ?? ''}`;
         card.append(nama, mapel, id);
+        if (pending.some(op => op.id === String(guru.id))) {
+          const flag = document.createElement('div');
+          flag.className = 'pending';
+          flag.textContent = 'Perubahan lokal · belum dikirim';
+          card.append(flag);
+        }
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const edit = document.createElement('button');
+        edit.className = 'btn small'; edit.textContent = 'Ubah';
+        edit.disabled = !pendingReady;
+        edit.addEventListener('click', () => openForm(guru));
+        const del = document.createElement('button');
+        del.className = 'btn danger small'; del.textContent = 'Hapus';
+        del.disabled = !pendingReady;
+        del.addEventListener('click', async () => {
+          if (saving || !confirm('Hapus ' + guru.nama + ' dari tampilan lokal?')) return;
+          const ok = await queueOperation({operationId: newId(), type: 'delete', id: String(guru.id), createdAt: new Date().toISOString()});
+          if (ok && editing?.id === guru.id) closeForm();
+        });
+        actions.append(edit, del); card.append(actions);
         fragment.append(card);
       }
       if (!data.length) fragment.append(document.createTextNode('Belum ada data guru.'));
@@ -170,9 +320,9 @@
       syncInfo.textContent = detail;
     }
     function showData(record, source, seconds) {
-      renderGuru(record.data);
+      renderEffective();
       status.classList.remove('error');
-      status.textContent = `${record.data.length} guru | ${source} | ${seconds} detik`;
+      status.textContent = `${record.data.length} guru dari data dasar | ${source} | ${seconds} detik`;
       showCacheTime(record);
     }
     // 7. Stale-while-revalidate: cache tampil dulu, lalu cek API.
@@ -188,6 +338,8 @@
       let source = currentSource || 'Memori';
       try {
         try {
+          // Jangan membaca ulang antrean ketika sebuah perubahan sedang disimpan.
+          if (!saving) { pending = await readPending(); pendingReady = true; }
           const record = await readLocal();
           if (record && Array.isArray(record.data) && (!cached ||
               (record.checkedAt || record.updatedAt || '') >= (cached.checkedAt || cached.updatedAt || ''))) {
@@ -203,6 +355,7 @@
           showData(cached, source, elapsed(start));
         } else {
           status.textContent = 'Belum ada data lokal.';
+          renderEffective();
         }
         if (!navigator.onLine && !forceRefresh) {
           setSync('Offline', cached ? 'Menampilkan data terakhir. Sinkronisasi dilanjutkan saat jaringan kembali.' : 'Belum ada cache. Hubungkan internet untuk mengambil data pertama.');
@@ -226,11 +379,12 @@
         current = record;
         currentSource = 'Memori';
         if (changed) showData(record, 'Server', serverTime);
+        else displayPending();
         try {
           await saveLocal(record);
           currentSource = 'IndexedDB';
           showCacheTime(record);
-          setSync('Tersinkronisasi', `${changed ? 'Data diperbarui' : 'Tidak ada perubahan'} | Server: ${serverTime} detik | Cek terakhir: ${dateLabel(now)}`);
+          setSync('Data server diperiksa', `${changed ? 'Data diperbarui' : 'Tidak ada perubahan'} | Server: ${serverTime} detik | Cek terakhir: ${dateLabel(now)}`);
         } catch (error) {
           setSync('Cache belum tersimpan', `Data server tersedia, tetapi gagal menyimpan IndexedDB. | Server: ${serverTime} detik`);
           console.warn(error);
@@ -248,6 +402,7 @@
         running = false;
         tombol.disabled = false;
         showConnection();
+        displayPending();
       }
     }
     // 8. Cek ketika jaringan kembali dan tiap 60 detik selama admin terlihat.
