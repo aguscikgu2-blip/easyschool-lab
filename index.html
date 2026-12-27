@@ -47,7 +47,7 @@
   <header>
     <h2>EasySchool Lab</h2>
     <div>Sistem Administrasi Sekolah</div>
-    <small>Pelajaran 8 · Outbox Sync v1</small>
+    <small>Pelajaran 9 · Auto Write Sync v1</small>
     <div class="indicators"><span class="indicator" id="connection" role="status"></span><span class="indicator" id="sync-state" role="status">Belum diperiksa</span></div>
   </header>
   <main>
@@ -78,8 +78,9 @@
       <p id="status" role="status"></p>
       <p id="sync-info" role="status"></p>
       <p id="cache-info"></p>
-      <div class="notice"><strong id="pending-count">Antrean lokal: 0 perubahan</strong><br>Perubahan disimpan lokal dahulu. Kirim manual ke Spreadsheet dummy setelah online.<div class="actions"><button class="btn small" id="btnSend" disabled>Kirim ke Spreadsheet</button><button class="btn secondary small" id="btnDiscard" disabled>Batalkan semua perubahan lokal</button></div></div>
+      <div class="notice"><strong id="pending-count">Antrean lokal: 0 perubahan</strong><br>Perubahan disimpan lokal dahulu. Aktifkan kirim otomatis untuk sesi ini atau kirim manual ke Spreadsheet dummy.<p id="auto-state" role="status">Kirim otomatis nonaktif.</p><div class="actions"><button class="btn small" id="btnAuto">Aktifkan Kirim Otomatis</button><button class="btn small" id="btnSend" disabled>Kirim ke Spreadsheet</button><button class="btn secondary small" id="btnDiscard" disabled>Batalkan semua perubahan lokal</button></div></div>
       <p id="edit-info" role="status"></p>
+      <form class="form" id="autoForm" hidden><h3>Aktifkan kirim otomatis</h3><p>Selama halaman ini terbuka, antrean dummy akan dikirim otomatis ketika Administrator aktif dan jaringan tersedia. Kunci hanya di memori halaman; tidak disimpan.</p><label for="autoKey">Kunci lab</label><input id="autoKey" type="password" required minlength="24" autocomplete="off"><div class="actions"><button class="btn" type="submit">Aktifkan untuk sesi ini</button><button class="btn secondary" id="btnCancelAuto" type="button">Batal</button></div></form>
       <form class="form" id="sendForm" hidden><h3>Kirim antrean lokal</h3><p>Masukkan kunci lab dari Script Properties. Kunci tidak disimpan ke database browser.</p><label for="writeKey">Kunci lab</label><input id="writeKey" type="password" required minlength="24" autocomplete="off"><div class="actions"><button class="btn" id="btnConfirmSend" type="submit">Konfirmasi Kirim</button><button class="btn secondary" id="btnCancelSend" type="button">Batal</button></div></form>
       <form class="form" id="guruForm" hidden>
         <h3 id="formTitle">Tambah Guru</h3>
@@ -206,6 +207,26 @@
     let attempted = false;
     let sending = false;
     let apiReady = false;
+    let autoKey = '';
+    let autoTimer = null;
+    let autoNote = '';
+    let queueEpoch = 0;
+    function showAuto() {
+      byId('btnAuto').textContent = autoKey ? 'Nonaktifkan Kirim Otomatis' : 'Aktifkan Kirim Otomatis';
+      byId('auto-state').textContent = autoKey
+        ? (sending ? 'Otomatis aktif · sedang mengirim.' : !navigator.onLine ? 'Otomatis aktif · menunggu jaringan.' : pending.length ? 'Otomatis aktif · antrean menunggu giliran.' : 'Otomatis aktif · tidak ada antrean.')
+        : (autoNote || 'Kirim otomatis nonaktif.');
+    }
+    function stopAuto(note = '') {
+      clearTimeout(autoTimer); autoTimer = null; autoKey = ''; autoNote = note; showAuto();
+    }
+    function canAutoSend() {
+      return !!autoKey && pendingReady && pending.length > 0 && !!pendingBase && apiReady && navigator.onLine && adminVisible() && !document.hidden && !sending && !running && !saving && form.hidden && byId('sendForm').hidden && byId('autoForm').hidden;
+    }
+    function scheduleAuto() {
+      clearTimeout(autoTimer); autoTimer = null; showAuto();
+      if (canAutoSend()) autoTimer = setTimeout(() => { autoTimer = null; if (canAutoSend()) void sendQueue(autoKey, true); }, 2000);
+    }
     function acceptQueue(q){pending=q.ops;pendingBase=q.base;attempted=q.attempt;}
     let pendingReady = false;
     let editing = null;
@@ -221,6 +242,7 @@
       byId('btnSend').disabled = !pendingReady || !pending.length || !pendingBase || saving || sending || running || !navigator.onLine || !apiReady;
       byId('btnConfirmSend').disabled = sending || running;
       if(attempted) byId('pending-count').textContent += ' · kirim ulang diperlukan sebelum mengedit';
+      showAuto();
     }
     function renderEffective() {
       renderGuru(applyPending(pending.length && pendingBase ? pendingBase : (current?.data || []), pending));
@@ -238,13 +260,13 @@
       editInfo.textContent = '';
       byId('nama').focus();
     }
-    function closeForm() { form.hidden = true; editing = null; }
+    function closeForm() { form.hidden = true; editing = null; scheduleAuto(); }
     function newId() {
       return 'LAB-' + (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`);
     }
     async function queueOperation(op) {
       if (saving || sending || attempted || !pendingReady) return false;
-      saving = true;
+      saving = true; queueEpoch++;
       displayPending();
       try {
         acceptQueue(await changePending(op));
@@ -254,7 +276,7 @@
       } catch (error) {
         editInfo.textContent = 'Penyimpanan gagal: ' + error.message;
         return false;
-      } finally { saving = false; displayPending(); }
+      } finally { saving = false; queueEpoch++; displayPending(); scheduleAuto(); }
     }
     byId('btnAdd').addEventListener('click', () => openForm());
     byId('btnCancel').addEventListener('click', closeForm);
@@ -279,7 +301,7 @@
     // 4. Navigasi SPA, tanpa memuat ulang halaman.
     function openPage(pageId) {
       document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== pageId; });
-      if (pageId === 'admin') loadGuru(false);
+      if (pageId === 'admin') loadGuru(false); else scheduleAuto();
     }
     document.querySelectorAll('[data-page]').forEach(button => {
       button.addEventListener('click', () => openPage(button.dataset.page));
@@ -372,7 +394,7 @@
       try {
         try {
           // Jangan membaca ulang antrean ketika sebuah perubahan sedang disimpan.
-          if (!saving) { acceptQueue(await readQueue()); pendingReady = true; }
+          if (!saving) { const epoch = queueEpoch; const q = await readQueue(); if (!saving && epoch === queueEpoch) { acceptQueue(q); pendingReady = true; } }
           const record = await readLocal();
           if (record && Array.isArray(record.data) && (!cached ||
               (record.checkedAt || record.updatedAt || '') >= (cached.checkedAt || cached.updatedAt || ''))) {
@@ -437,19 +459,38 @@
         tombol.disabled = false;
         showConnection();
         displayPending();
+        scheduleAuto();
       }
     }
-    // Kirim manual: simpan penanda sebelum POST, konfirmasi sebelum menghapus antrean.
-    const sendForm=byId('sendForm');
-    byId('btnSend').addEventListener('click',()=>{sendForm.hidden=false;byId('writeKey').focus();});
-    byId('btnCancelSend').addEventListener('click',()=>{sendForm.hidden=true;byId('writeKey').value='';});
+    // Kunci sesi tidak disimpan. Pengiriman otomatis dan manual memakai fungsi yang sama.
+    const sendForm=byId('sendForm'), autoForm=byId('autoForm');
+    byId('btnAuto').addEventListener('click',()=>{
+      if(autoKey){stopAuto();return;}
+      autoForm.hidden=false;byId('autoKey').focus();scheduleAuto();
+    });
+    byId('btnCancelAuto').addEventListener('click',()=>{autoForm.hidden=true;byId('autoKey').value='';scheduleAuto();});
+    autoForm.addEventListener('submit',event=>{
+      event.preventDefault();
+      const key=byId('autoKey').value;
+      if(key.length<24)return;
+      if(!confirm('Aktifkan pengiriman otomatis perubahan ke Spreadsheet dummy untuk sesi ini?'))return;
+      autoKey=key;autoNote='';byId('autoKey').value='';autoForm.hidden=true;
+      scheduleAuto();
+    });
+    byId('btnSend').addEventListener('click',()=>{sendForm.hidden=false;byId('writeKey').focus();scheduleAuto();});
+    byId('btnCancelSend').addEventListener('click',()=>{sendForm.hidden=true;byId('writeKey').value='';scheduleAuto();});
     sendForm.addEventListener('submit',async event=>{
       event.preventDefault();
       if(sending||running||saving||!apiReady||!navigator.onLine)return;
       const key=byId('writeKey').value;
       byId('writeKey').value='';sendForm.hidden=true;
-      if(!confirm('Kirim antrean ke Spreadsheet percobaan?'))return;
-      sending=true;closeForm();displayPending();tombol.disabled=true;renderEffective();
+      if(!confirm('Kirim antrean ke Spreadsheet percobaan?')){scheduleAuto();return;}
+      await sendQueue(key,false);
+    });
+    async function sendQueue(key, automatic) {
+      if(sending||running||saving||!apiReady||!navigator.onLine||!pending.length)return;
+      if(automatic && !canAutoSend())return;
+      sending=true;clearTimeout(autoTimer);autoTimer=null;closeForm();displayPending();tombol.disabled=true;renderEffective();
       let snapshot;
       try{
         snapshot=await readQueue();
@@ -464,6 +505,7 @@
           result=await response.json();
         }finally{clearTimeout(timeout);}
         if(!result.ok){
+          stopAuto('Otomatis dijeda: server menolak pengiriman. Periksa pesan dan antrean.');
           if(result.code==='CONFLICT'){
             await markAttempt(snapshot,'unlock');attempted=false;
             setSync('Konflik data','Tidak menimpa server. Periksa Spreadsheet; antrean tetap tersimpan.');
@@ -480,24 +522,28 @@
         setSync('Tersinkronisasi',result.alreadyApplied?'Hasil sudah ada di server; antrean dibersihkan tanpa menulis ulang.':'Spreadsheet berhasil diperbarui dan diverifikasi.');
         editInfo.textContent='Antrean selesai. '+snapshot.ops.length+' operasi terkonfirmasi.';
       }catch(error){
+        stopAuto('Otomatis dijeda: pengiriman belum terkonfirmasi. Kirim ulang setelah diperiksa.');
         setSync('Pengiriman belum dikonfirmasi','Antrean dipertahankan. Jika permintaan terputus, kirim ulang antrean yang sama.');
         editInfo.textContent='Belum berhasil: '+error.message;
-      }finally{sending=false;tombol.disabled=false;renderEffective();}
-    });
+      }finally{sending=false;tombol.disabled=false;renderEffective();scheduleAuto();}
+    }
     // 8. Cek ketika jaringan kembali dan tiap 60 detik selama admin terlihat.
     showConnection();
     window.addEventListener('offline', () => {
       showConnection();
       setSync('Offline', 'Jaringan terputus. Data lokal tetap tersedia jika sudah tersimpan.');
       displayPending();
+      scheduleAuto();
     });
     window.addEventListener('online', () => {
       showConnection();
       if (adminVisible() && !document.hidden) loadGuru(false);
       else setSync('Perlu diperiksa', 'Buka Administrator untuk memeriksa data terbaru.');
+      scheduleAuto();
     });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && adminVisible() && navigator.onLine) loadGuru(false);
+      scheduleAuto();
     });
     setInterval(() => {
       if (!document.hidden && adminVisible() && navigator.onLine) loadGuru(false);
