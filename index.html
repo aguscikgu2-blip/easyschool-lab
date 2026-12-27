@@ -1,0 +1,301 @@
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>EasySchool Lab</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: Arial, sans-serif;
+            background: #f1f5f9;
+            margin: 0;
+            color: #1e293b;
+        }
+
+        header {
+            background: #0f766e;
+            color: white;
+            padding: 20px;
+        }
+
+        header h2 {
+            margin: 0 0 8px;
+        }
+
+        main {
+            max-width: 700px;
+            margin: auto;
+            padding: 16px;
+        }
+
+        .card {
+            display: block;
+            width: 100%;
+            background: white;
+            padding: 20px;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            margin-bottom: 12px;
+            text-align: left;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        .card strong {
+            display: block;
+            font-size: 18px;
+            margin-bottom: 8px;
+        }
+
+        .card:hover {
+            border-color: #0f766e;
+            background: #f0fdfa;
+        }
+
+        .page {
+            display: none;
+        }
+
+        .active {
+            display: block;
+        }
+
+        .btn {
+            background: #0f766e;
+            color: white;
+            border: none;
+            padding: 12px 18px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 14px;
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+        }
+
+        .toolbar {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+        }
+
+        .guru-card {
+            background: white;
+            padding: 16px;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            margin-bottom: 10px;
+        }
+
+        .guru-nama {
+            font-weight: bold;
+            font-size: 16px;
+            margin-bottom: 6px;
+        }
+
+        .guru-mapel {
+            color: #64748b;
+            font-size: 14px;
+        }
+
+        .guru-id {
+            color: #64748b;
+            font-size: 12px;
+            margin-top: 6px;
+        }
+
+        #status {
+            font-size: 13px;
+            color: #0f766e;
+        }
+    </style>
+</head>
+
+<body>
+
+    <header>
+        <h2>EasySchool Lab</h2>
+        <div>Sistem Administrasi Sekolah</div>
+    </header>
+
+    <main>
+
+        <section id="portal" class="page active">
+
+            <h3>Portal Sekolah</h3>
+
+            <button class="card" onclick="openPage('piket')">
+                <strong>Piket Harian</strong>
+                Pengelolaan kegiatan harian sekolah.
+            </button>
+
+            <button class="card" onclick="openPage('jurnal')">
+                <strong>Jurnal Guru</strong>
+                Pengelolaan jurnal pembelajaran.
+            </button>
+
+            <button class="card" onclick="openPage('admin')">
+                <strong>Administrator</strong>
+                Pengelolaan data sekolah.
+            </button>
+
+        </section>
+
+        <section id="piket" class="page">
+
+            <h2>Piket Harian</h2>
+            <p>Selamat datang di modul Piket Harian.</p>
+
+            <button class="btn" onclick="openPage('portal')">
+                Kembali ke Portal
+            </button>
+
+        </section>
+
+        <section id="jurnal" class="page">
+
+            <h2>Jurnal Guru</h2>
+            <p>Selamat datang di modul Jurnal Guru.</p>
+
+            <button class="btn" onclick="openPage('portal')">
+                Kembali ke Portal
+            </button>
+
+        </section>
+
+        <section id="admin" class="page">
+
+            <h2>Administrator</h2>
+
+            <div class="toolbar">
+
+                <button class="btn" onclick="openPage('portal')">
+                    Kembali
+                </button>
+
+                <button class="btn" id="btnLoad"
+                        onclick="loadGuru()">
+                    Muat Ulang Data
+                </button>
+
+            </div>
+
+            <h3>Master Data Guru</h3>
+
+            <p id="status" role="status"></p>
+
+            <div id="daftarGuru"></div>
+
+        </section>
+
+    </main>
+
+    <script>
+
+        const API_URL =
+            "https://script.google.com/macros/s/AKfycbxuiPtDS5TmuAjVzRJHvouLNDvWYxkgVWMLCK2kJl9TygR-dT7o-TIi3NlrAX4aGk5Z/exec";
+
+        function openPage(pageId) {
+
+            document.querySelectorAll('.page')
+                .forEach(page => {
+                    page.classList.remove('active');
+                });
+
+            document.getElementById(pageId)
+                .classList.add('active');
+
+            if (pageId === 'admin') {
+                loadGuru();
+            }
+
+        }
+
+        async function loadGuru() {
+
+            const status = document.getElementById('status');
+            const daftar = document.getElementById('daftarGuru');
+            const tombol = document.getElementById('btnLoad');
+
+            if (tombol.disabled) return;
+
+            tombol.disabled = true;
+            status.textContent = 'Mengambil data dari server...';
+
+            const mulai = performance.now();
+
+            try {
+
+                const response = await fetch(API_URL);
+
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
+
+                const result = await response.json();
+
+                if (!result.ok || !Array.isArray(result.data)) {
+                    throw new Error('Data API tidak valid.');
+                }
+
+                daftar.replaceChildren();
+
+                result.data.forEach(guru => {
+
+                    const card = document.createElement('div');
+                    card.className = 'guru-card';
+
+                    const nama = document.createElement('div');
+                    nama.className = 'guru-nama';
+                    nama.textContent = guru.nama;
+
+                    const mapel = document.createElement('div');
+                    mapel.className = 'guru-mapel';
+                    mapel.textContent = guru.mapel;
+
+                    const id = document.createElement('div');
+                    id.className = 'guru-id';
+                    id.textContent = guru.id + ' | ' + guru.status;
+
+                    card.append(nama, mapel, id);
+                    daftar.append(card);
+
+                });
+
+                const durasi = (
+                    (performance.now() - mulai) / 1000
+                ).toFixed(2);
+
+                status.textContent =
+                    result.data.length +
+                    ' guru berhasil dimuat | ' +
+                    durasi + ' detik';
+
+            } catch (error) {
+
+                status.textContent =
+                    'Gagal memuat data: ' + error.message;
+
+                console.error(error);
+
+            } finally {
+
+                tombol.disabled = false;
+
+            }
+
+        }
+
+    </script>
+
+</body>
+</html>
