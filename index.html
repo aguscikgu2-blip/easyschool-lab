@@ -47,7 +47,7 @@
   <header>
     <h2>EasySchool Lab</h2>
     <div>Sistem Administrasi Sekolah</div>
-    <small>Pelajaran 9 · Auto Write Sync v1</small>
+    <small>Pelajaran 9.1 · Auto Write Sync v1.1</small>
     <div class="indicators"><span class="indicator" id="connection" role="status"></span><span class="indicator" id="sync-state" role="status">Belum diperiksa</span></div>
   </header>
   <main>
@@ -210,22 +210,50 @@
     let autoKey = '';
     let autoTimer = null;
     let autoNote = '';
+    const RETRY_DELAYS = [5000, 10000, 20000, 40000, 60000];
+    let retryCount = 0;
+    let autoNotBefore = 0;
+    let retryReason = '';
     let queueEpoch = 0;
     function showAuto() {
       byId('btnAuto').textContent = autoKey ? 'Nonaktifkan Kirim Otomatis' : 'Aktifkan Kirim Otomatis';
       byId('auto-state').textContent = autoKey
-        ? (sending ? 'Otomatis aktif · sedang mengirim.' : !navigator.onLine ? 'Otomatis aktif · menunggu jaringan.' : pending.length ? 'Otomatis aktif · antrean menunggu giliran.' : 'Otomatis aktif · tidak ada antrean.')
+        ? (sending ? 'Otomatis aktif · sedang mengirim.' : !navigator.onLine ? 'Otomatis aktif · menunggu jaringan.' : pending.length ? (retryReason ? `Otomatis aktif · ${retryReason} · percobaan ulang ${retryCount}/${RETRY_DELAYS.length}.` : 'Otomatis aktif · antrean menunggu giliran.') : 'Otomatis aktif · tidak ada antrean.')
         : (autoNote || 'Kirim otomatis nonaktif.');
     }
     function stopAuto(note = '') {
-      clearTimeout(autoTimer); autoTimer = null; autoKey = ''; autoNote = note; showAuto();
+      clearTimeout(autoTimer); autoTimer = null; autoKey = ''; autoNote = note;
+      retryCount = 0; autoNotBefore = 0; retryReason = ''; showAuto();
     }
     function canAutoSend() {
       return !!autoKey && pendingReady && pending.length > 0 && !!pendingBase && apiReady && navigator.onLine && adminVisible() && !document.hidden && !sending && !running && !saving && form.hidden && byId('sendForm').hidden && byId('autoForm').hidden;
     }
     function scheduleAuto() {
       clearTimeout(autoTimer); autoTimer = null; showAuto();
-      if (canAutoSend()) autoTimer = setTimeout(() => { autoTimer = null; if (canAutoSend()) void sendQueue(autoKey, true); }, 2000);
+      if (canAutoSend()) {
+        const delay = Math.max(2000, autoNotBefore - Date.now());
+        autoTimer = setTimeout(() => {
+          autoTimer = null;
+          if (canAutoSend()) void sendQueue(autoKey, true);
+        }, delay);
+      }
+    }
+    // Kegagalan sementara: tetap simpan antrean dan kunci sesi.
+    // Kirim ulang snapshot yang sama, bukan membuat operasi baru.
+    function retryTemporary(reason, automatic, key) {
+      if (!automatic || !autoKey || autoKey !== key) {
+        stopAuto('Pengiriman belum terkonfirmasi. Kirim ulang antrean yang sama.');
+        return false;
+      }
+      if (retryCount >= RETRY_DELAYS.length) {
+        stopAuto('Batas 5 percobaan ulang tercapai. Antrean aman; aktifkan kembali atau kirim manual.');
+        return false;
+      }
+      const delay = RETRY_DELAYS[retryCount++];
+      autoNotBefore = Date.now() + delay;
+      retryReason = reason + ' — jeda ' + delay / 1000 + ' detik';
+      showAuto();
+      return true;
     }
     function acceptQueue(q){pending=q.ops;pendingBase=q.base;attempted=q.attempt;}
     let pendingReady = false;
@@ -474,7 +502,7 @@
       const key=byId('autoKey').value;
       if(key.length<24)return;
       if(!confirm('Aktifkan pengiriman otomatis perubahan ke Spreadsheet dummy untuk sesi ini?'))return;
-      autoKey=key;autoNote='';byId('autoKey').value='';autoForm.hidden=true;
+      autoKey=key;autoNote='';retryCount=0;autoNotBefore=0;retryReason='';byId('autoKey').value='';autoForm.hidden=true;
       scheduleAuto();
     });
     byId('btnSend').addEventListener('click',()=>{sendForm.hidden=false;byId('writeKey').focus();scheduleAuto();});
@@ -492,6 +520,7 @@
       if(automatic && !canAutoSend())return;
       sending=true;clearTimeout(autoTimer);autoTimer=null;closeForm();displayPending();tombol.disabled=true;renderEffective();
       let snapshot;
+      let requestStarted = false;
       try{
         snapshot=await readQueue();
         if(!snapshot.ops.length||!Array.isArray(snapshot.base))throw new Error('Antrean atau data dasar belum siap.');
@@ -500,11 +529,23 @@
         const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),30000);
         let result;
         try{
+          requestStarted = true;
           const response=await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action:'syncOutbox',key,base:snapshot.base,operations:snapshot.ops}),signal:controller.signal});
-          if(!response.ok)throw new Error('HTTP '+response.status);
+          if(!response.ok) {
+            const err = new Error('HTTP '+response.status);
+            err.temporary = [408,429,500,502,503,504].includes(response.status);
+            throw err;
+          }
           result=await response.json();
         }finally{clearTimeout(timeout);}
+        if (!result || typeof result.ok !== 'boolean') throw new Error('Respons server tidak valid.');
         if(!result.ok){
+          if (result.code === 'BUSY') {
+            const retrying = retryTemporary('Server sibuk', automatic, key);
+            setSync('Server sibuk', retrying ? 'Antrean dipertahankan. Akan mencoba ulang otomatis.' : 'Antrean dipertahankan. Coba kirim ulang.');
+            editInfo.textContent = result.message || 'Server sibuk.';
+            return;
+          }
           stopAuto('Otomatis dijeda: server menolak pengiriman. Periksa pesan dan antrean.');
           if(result.code==='CONFLICT'){
             await markAttempt(snapshot,'unlock');attempted=false;
@@ -518,12 +559,16 @@
         const now=new Date().toISOString(),record={data:result.data,updatedAt:now,checkedAt:now};
         await markAttempt(snapshot,'success',record);
         pending=[];pendingBase=null;attempted=false;current=record;currentSource='IndexedDB';
+        retryCount=0;autoNotBefore=0;retryReason='';autoNote='';
         showData(record,'Server terkonfirmasi','—');
         setSync('Tersinkronisasi',result.alreadyApplied?'Hasil sudah ada di server; antrean dibersihkan tanpa menulis ulang.':'Spreadsheet berhasil diperbarui dan diverifikasi.');
         editInfo.textContent='Antrean selesai. '+snapshot.ops.length+' operasi terkonfirmasi.';
       }catch(error){
-        stopAuto('Otomatis dijeda: pengiriman belum terkonfirmasi. Kirim ulang setelah diperiksa.');
-        setSync('Pengiriman belum dikonfirmasi','Antrean dipertahankan. Jika permintaan terputus, kirim ulang antrean yang sama.');
+        const temporary = requestStarted && (error.name === 'AbortError' || error.name === 'TypeError' || error.temporary === true);
+        let retrying = false;
+        if (temporary) retrying = retryTemporary('Koneksi/server belum siap', automatic, key);
+        else stopAuto('Otomatis dijeda: hasil pengiriman perlu diperiksa. Antrean tetap tersimpan.');
+        setSync('Pengiriman belum dikonfirmasi', retrying ? 'Antrean dipertahankan. Akan dikirim ulang otomatis.' : 'Antrean dipertahankan. Kirim ulang antrean yang sama setelah diperiksa.');
         editInfo.textContent='Belum berhasil: '+error.message;
       }finally{sending=false;tombol.disabled=false;renderEffective();scheduleAuto();}
     }
@@ -537,6 +582,8 @@
     });
     window.addEventListener('online', () => {
       showConnection();
+      // navigator.onLine bukan bukti internet sudah siap. Tunggu sedikit.
+      if (autoKey) autoNotBefore = Math.max(autoNotBefore, Date.now() + 5000);
       if (adminVisible() && !document.hidden) loadGuru(false);
       else setSync('Perlu diperiksa', 'Buka Administrator untuk memeriksa data terbaru.');
       scheduleAuto();
@@ -548,6 +595,11 @@
     setInterval(() => {
       if (!document.hidden && adminVisible() && navigator.onLine) loadGuru(false);
     }, 60000);
+    // Cadangan bila browser HP tidak mengirim event online saat kembali ke halaman.
+    setInterval(() => {
+      if (autoTimer === null && canAutoSend()) scheduleAuto();
+      showConnection();
+    }, 5000);
   </script>
 </body>
 </html>
